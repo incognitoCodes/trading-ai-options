@@ -18,6 +18,7 @@ Cron example (run at 6am + 6pm SGT every weekday):
 import sys
 import os
 import argparse
+from pathlib import Path
 import logging
 import time
 from datetime import datetime
@@ -48,7 +49,6 @@ from research_agents.config import (
     OPTIONS_EMAIL_RECIPIENT,
     OPTIONS_USE_MOOMOO_REALTIME,
     OPTIONS_MIN_IV_LEVEL,
-    OPTIONS_WEEKLY_TARGET,
     OPTIONS_MAX_RECOMMENDATIONS,
     OPTIONS_PREFILTER_TOP_N,
 )
@@ -72,6 +72,7 @@ def run(
     tickers: list[str] = None,
     quick: bool = False,
     send_email: bool = True,
+    slot: str = None,
 ):
     """Options premium advisory pipeline."""
     start_time = time.time()
@@ -97,22 +98,52 @@ def run(
     report_gen = OptionsReportGenerator()
     emailer = EmailSender()
 
-    # Step 0: Current stock holdings (for covered-call writes). Best-effort —
-    # if OpenD is down we simply generate no covered calls this run.
+    # Step 0: Morning book review — every open option assessed, this week's
+    # banked premium against the weekly target, and stock holdings for covered
+    # calls. Best-effort: if OpenD is down, new trades are sized to the full
+    # target and no covered calls are written.
     holdings = {}
+    book = None
     if OPTIONS_USE_MOOMOO_REALTIME:
+        logger.info("Step 0: Reviewing your options book and stock holdings...")
         try:
             from research_agents.position_manager import OptionPositionAdvisor
             _pos = OptionPositionAdvisor()
-            if _pos.connect():
-                holdings = _pos.fetch_stock_holdings()
-                _pos.close()
+            try:
+                if _pos.connect():
+                    holdings = _pos.fetch_stock_holdings()
+                    book = _pos.review_book(holdings=holdings)
+            finally:
+                _pos.close()   # always: an open MooMoo context blocks process exit
         except Exception as e:
-            logger.warning(f"  Holdings fetch skipped: {e}")
+            logger.warning(f"  Book review skipped: {e}")
+
+    buying_power = book["summary"].get("buying_power") if book else None
+    if book:
+        s = book["summary"]
+        logger.info(
+            f"  Book: {s['n_positions']} open option(s), {s['n_action']} need "
+            f"action, {s['n_watch']} on watch | unrealized P&L ${s['unrealized_pl']:,.0f}"
+        )
+        logger.info(
+            f"  Banked this week: ${s['net_premium_week']:,.0f} net premium | "
+            f"buying power: "
+            + (f"${buying_power:,.0f}" if buying_power is not None else "unknown")
+        )
+
     if holdings:
+        # Mark how many shares are still free for a covered call. Shares that
+        # already have a call written on them are not offered again.
+        if book:
+            free = {u["ticker"]: u["free_contracts"] for u in book["summary"]["uncovered"]}
+            for t, h in holdings.items():
+                h["free_shares"] = free.get(t, 0) * 100
         logger.info(
             f"  Holdings for covered calls: "
-            + ", ".join(f"{t}({h['shares']}sh)" for t, h in list(holdings.items())[:12])
+            + ", ".join(
+                f"{t}({h['shares']}sh, {h.get('free_shares', h['shares'])} free)"
+                for t, h in list(holdings.items())[:12]
+            )
         )
         # Always analyze held names (even outside the universe / pre-filter).
         watchlist = list(dict.fromkeys(watchlist + list(holdings.keys())))
@@ -214,23 +245,24 @@ def run(
             f"(score {top_opps[0]['premium_score']}/100)"
         )
 
-    # Step 3b: Build two-part weekly portfolio toward $4K target.
-    #   Part 1 = high-conviction gated trades; Part 2 = confirmed near-misses
-    #   added only to reach the $4,000 target.
-    logger.info("Step 3b: Building two-part weekly portfolio (target $4,000)...")
+    # Step 3b: New trades — covered calls on free shares first, then the
+    #   best-edge premium-selling trades, sized by risk against buying power.
+    #   No income target: maximise expected profit for the risk taken.
+    logger.info("Step 3b: Selecting best-edge trades, sized by risk...")
     portfolio = advisor.build_two_part_portfolio(
         options_results,
-        target=OPTIONS_WEEKLY_TARGET,
-        max_contracts=30,
-        max_per_ticker=5,
+        buying_power=buying_power,
+        # Dollar risk (OPTIONS_RISK_PER_TRADE / OPTIONS_MAX_DEPLOY) is the real
+        # limit; these contract caps are only a backstop.
+        max_contracts=100,
+        max_per_ticker=20,
         max_trades=OPTIONS_MAX_RECOMMENDATIONS,
     )
     logger.info(
-        f"  Portfolio: {portfolio['total_contracts']} contracts, "
-        f"${portfolio['total_premium']:,.0f} premium "
-        f"({portfolio['pct_of_target']:.0f}% of ${OPTIONS_WEEKLY_TARGET:,.0f}) "
-        f"— Part 1 (high-conviction) ${portfolio['core_premium']:,.0f}, "
-        f"Part 2 (fillers) ${portfolio['fill_premium']:,.0f}"
+        f"  New trades: {len(portfolio['trades'])} ({portfolio['total_contracts']} "
+        f"contracts) | premium ${portfolio['total_premium']:,.0f} | expected value "
+        f"${portfolio['total_expected_value']:,.0f} | capital at risk "
+        f"${portfolio['capital_at_risk']:,.0f}"
     )
 
     # Step 3b.1: Trader sentiment — news tone for the recommended shortlist,
@@ -262,28 +294,18 @@ def run(
                     tag += " ⚠"
             t["remark"] = f"{t.get('remark', '')} · {tag}".strip(" ·")
 
-    # Step 3d: Pull OPEN option positions and generate defensive advice
-    positions = None
-    if OPTIONS_USE_MOOMOO_REALTIME:
-        logger.info("Step 3d: Fetching open option positions for defensive advice...")
-        try:
-            from research_agents.position_manager import OptionPositionAdvisor
-            pos_adv = OptionPositionAdvisor()
-            if pos_adv.connect():
-                positions = pos_adv.advise()
-                pos_adv.close()
-                logger.info(
-                    f"  {len(positions)} open option position(s): "
-                    + ", ".join(
-                        f"{p['side']} {p['contracts']}x {p['underlying']} "
-                        f"${p['strike']:.0f}{p['type'][0]} [{p['assessment']['verdict']}]"
-                        for p in positions
-                    )
-                )
-            else:
-                logger.warning("  Could not connect for positions — skipping.")
-        except Exception as e:
-            logger.warning(f"  Position advisory skipped: {e}")
+    # Step 3d: Open option positions were already reviewed in Step 0; reuse
+    # them for the report rather than querying the broker a second time.
+    positions = book["positions"] if book else None
+    if positions:
+        logger.info(
+            f"  {len(positions)} open option position(s): "
+            + ", ".join(
+                f"{p['side']} {p['contracts']}x {p['underlying']} "
+                f"${p['strike']:.0f}{p['type'][0]} [{p['assessment']['verdict']}]"
+                for p in positions
+            )
+        )
 
     # Step 3c: Backtest the core strategy so the email shows how it has
     # actually performed (approximate model — see options_backtester docs)
@@ -312,13 +334,16 @@ def run(
         macro_events=macro_events,
         iv_min_level=OPTIONS_MIN_IV_LEVEL,
         positions=positions,
+        book_summary=book["summary"] if book else None,
     )
 
     # Step 5: Email (ONLY to the configured OPTIONS_EMAIL_RECIPIENT)
     if send_email:
         logger.info("Step 5/5: Emailing options advisory...")
         date_label = datetime.now().strftime("%Y-%m-%d")
-        subject = f"Options Premium Advisory — {date_label}"
+        slot_txt = {"open+15m": " — 15 min after open",
+                    "open+1h": " — 1 hour after open"}.get(slot, "")
+        subject = f"Options Premium Advisory — {date_label}{slot_txt}"
         sent = emailer.send_report(
             html,
             subject=subject,
@@ -348,22 +373,53 @@ def run(
         )
 
     # ─── Weekly Trade Portfolio ─────────────────────────────────────
+    # ─── Your Options Book ─────────────────────────────────────────
+    if book:
+        s = book["summary"]
+        print("\n" + "=" * 80)
+        print("📒 YOUR OPTIONS BOOK")
+        print("=" * 80)
+        print(f"  Net premium banked this week: ${s['net_premium_week']:,.0f}")
+        print(
+            f"  Open options: {s['n_positions']}  |  Need action: {s['n_action']}  |  "
+            f"Watch: {s['n_watch']}  |  Unrealized P&L: ${s['unrealized_pl']:,.0f}  |  "
+            f"Premium left to decay: ${s['premium_left_to_decay']:,.0f}"
+        )
+        if s.get("buying_power") is not None:
+            print(f"  Buying power: ${s['buying_power']:,.0f}")
+        for u in s["uncovered"]:
+            print(
+                f"  ➜ {u['ticker']}: {u['shares']} shares, {u['short_calls']} call(s) "
+                f"written — {u['free_contracts']} more covered call(s) available"
+            )
+        for pos in book["positions"]:
+            a = pos["assessment"]
+            if a["verdict"] in ("HOLD",):
+                continue
+            print(
+                f"  [{a['verdict']}] {pos['side']} {pos['contracts']}x "
+                f"{pos['underlying']} ${pos['strike']:.0f}{pos['type'][0]} "
+                f"exp {pos['expiry']}"
+            )
+            for act in a["actions"][:2]:
+                print(f"      - {act}")
+
     print("\n" + "=" * 80)
-    print("💰 WEEKLY TRADE PORTFOLIO — Target: $5,000/week")
+    print("💰 NEW TRADES — best edge first, sized by risk")
     print("=" * 80)
 
     if portfolio and portfolio.get("trades"):
         p_trades = portfolio["trades"]
         p_total = portfolio["total_premium"]
         p_contracts = portfolio["total_contracts"]
-        p_pct = portfolio["pct_of_target"]
         p_max_loss = portfolio.get("total_max_loss", 0)
         tier_bk = portfolio.get("tier_breakdown", {})
 
         print(
             f"  Total Premium: ${p_total:,.0f}  |  "
-            f"Target: {p_pct:.0f}%  |  "
-            f"Contracts: {p_contracts}/40  |  "
+            f"Expected value: ${portfolio['total_expected_value']:,.0f}  |  "
+            f"Capital at risk: ${portfolio['capital_at_risk']:,.0f}  |  "
+            f"Contracts: {p_contracts}  |  "
             f"Max Risk: ${p_max_loss:,.0f}  |  "
             f"Portfolio R/R: 1:{p_max_loss/p_total:.1f}" if p_total > 0 else ""
         )
@@ -519,13 +575,71 @@ def main():
         "--tickers", nargs="+",
         help="Custom ticker list",
     )
+    parser.add_argument(
+        "--market-slot", action="store_true",
+        help="Scheduled mode: run only at 9:45 ET or 10:30 ET on a US trading "
+             "day (once per slot), otherwise exit quietly",
+    )
+    parser.add_argument(
+        "--test-email", action="store_true",
+        help="Send a short test email with your configured mail settings and exit",
+    )
     args = parser.parse_args()
 
-    run(
-        tickers=args.tickers,
-        quick=args.quick,
-        send_email=not args.no_email,
+    code = 0
+    try:
+        if args.test_email:
+            code = 0 if send_test_email() else 1
+        else:
+            slot = None
+            # Scheduled mode can also be switched on by environment variable, so
+            # it works through any wrapper that does not forward arguments.
+            if args.market_slot or os.environ.get("OPTIONS_MARKET_SLOT") == "1":
+                from research_agents.market_clock import current_slot, claim_slot
+                from research_agents.config import REPORT_DIR
+                slot = current_slot()
+                if slot is None:
+                    logger.info("Not a US-market advisory slot right now — skipping.")
+                    return
+                if not claim_slot(Path(REPORT_DIR), slot):
+                    logger.info(f"Slot {slot} already ran today — skipping duplicate.")
+                    return
+                logger.info(f"Market slot: {slot}")
+            run(
+                tickers=args.tickers,
+                quick=args.quick,
+                send_email=not args.no_email,
+                slot=slot,
+            )
+    except Exception:
+        logger.exception("Options pipeline failed")
+        code = 1
+    finally:
+        # Hard exit: a lingering MooMoo SDK thread must never keep this process
+        # alive after the work is done (it would hang the scheduled job).
+        logging.shutdown()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(code)
+
+
+def send_test_email() -> bool:
+    """Send a one-line test email through the pipeline's own mail settings."""
+    emailer = EmailSender()
+    when = datetime.now().strftime("%Y-%m-%d %H:%M")
+    html = (
+        "<div style='font-family:Segoe UI,Arial,sans-serif;font-size:14px;'>"
+        "<h2 style='color:#2e7d32;'>&#x2705; Options advisory email test</h2>"
+        f"<p>Sent by your Trading AI options pipeline at {when}. If you can read "
+        "this, the scheduled advisory can reach your inbox.</p>"
+        "</div>"
     )
+    ok = emailer.send_report(
+        html, subject=f"Options advisory — test email {when}",
+        recipients=[OPTIONS_EMAIL_RECIPIENT],
+    )
+    logger.info("Test email sent." if ok else "Test email FAILED — check .env mail settings.")
+    return ok
 
 
 if __name__ == "__main__":

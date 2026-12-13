@@ -68,6 +68,32 @@ python -m research_agents.run_portfolio_daily    # portfolio action plan
 python run_with_guard.py options                 # run a pipeline with auto-retry
 ```
 
+## Deploying to your scheduled job
+
+The scheduled launchd jobs run a separate copy of the code (by default
+`~/Documents/Trading_AI`). Deploy and schedule with two commands from this repo:
+
+```bash
+python3 scripts/sync_to_trading_ai.py      # pull main, copy, merge settings, test, auto-rollback
+python3 scripts/install_schedule.py        # options advisory at 9:45 and 10:30 ET on trading days
+```
+
+`sync_to_trading_ai.py` never overwrites a shared file you have edited, and
+only touches `OPTIONS_*` settings in your `config.py`. To check email delivery:
+`python -m research_agents.run_options_daily --test-email`.
+
+## How trades are chosen
+
+No fixed probability or IV bars. Each trade is priced at fair value on a
+realized-volatility forecast (`research_agents/edge.py`); only trades paid more
+than fair value qualify. They are ranked by expected profit per dollar at risk,
+adjusted for IV rank, skew, trend, macro weeks, short-expiry gamma and
+ex-dividend dates, confirmed on the live MooMoo book, and sized by risk against
+buying power (`OPTIONS_RISK_PER_TRADE`, `OPTIONS_MAX_DEPLOY`,
+`OPTIONS_MAX_PER_SECTOR`). Covered calls on free shares come first. Open
+positions are reviewed every run: take profit at 50%, the 21-DTE rule, rolls for
+credit, keeping covered shares, and flagging any call not backed by stock.
+
 ## Backtesting
 
 ```bash

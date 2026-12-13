@@ -54,6 +54,12 @@ logging.basicConfig(
     datefmt="%H:%M:%S",
 )
 logger = logging.getLogger("run_portfolio")
+logging.getLogger("yfinance").setLevel(logging.CRITICAL)
+
+# Time budgets (seconds). Price history first, then fundamentals get their own
+# extra window. Together they keep the run far inside the guard's timeout.
+RESEARCH_BUDGET_SECONDS = int(os.environ.get("PORTFOLIO_RESEARCH_BUDGET_SECONDS", "1500"))
+FUNDAMENTALS_BUDGET_SECONDS = int(os.environ.get("PORTFOLIO_FUNDAMENTALS_BUDGET_SECONDS", "1200"))
 
 
 def run(send_email: bool = True, paper: bool = False):
@@ -66,24 +72,31 @@ def run(send_email: bool = True, paper: bool = False):
 
     # --- Step 1: Connect to MooMoo and fetch portfolio ---
     logger.info("Step 1/5: Connecting to MooMoo OpenD...")
+    # Read everything needed from MooMoo up front, then close the connection
+    # straight away — in a finally, so an error can never leave it open. An open
+    # MooMoo context keeps background threads alive, which stops the process
+    # from exiting and makes the scheduled job hang until it is killed.
     advisor = PortfolioAdvisor()
+    account_info, positions = None, []
     try:
         advisor.connect()
+        logger.info("  Fetching account info...")
+        account_info = advisor.fetch_account_info(trd_env=trd_env)
+        if account_info:
+            logger.info("  Fetching positions...")
+            positions = advisor.fetch_positions(trd_env=trd_env)
     except Exception as e:
-        logger.error(f"Cannot connect to MooMoo OpenD: {e}")
-        logger.error("Make sure OpenD is running on localhost:11111")
-        return
-
-    logger.info("  Fetching account info...")
-    account_info = advisor.fetch_account_info(trd_env=trd_env)
+        logger.error(f"Cannot read portfolio from MooMoo OpenD: {e}")
+        logger.error("Make sure OpenD is running and logged in on localhost:11111")
+    finally:
+        try:
+            advisor.close()
+        except Exception:
+            pass
     if not account_info:
-        logger.error("Failed to fetch account info")
-        advisor.close()
+        logger.error("Failed to fetch account info — is OpenD running and logged in?")
         return
     logger.info(f"  Total assets: ${account_info['total_assets']:,.0f} | Cash: ${account_info['cash']:,.0f}")
-
-    logger.info("  Fetching positions...")
-    positions = advisor.fetch_positions(trd_env=trd_env)
     logger.info(f"  Found {len(positions)} open positions")
 
     # Get stock tickers from positions (filter out options contracts like SOXL260417C84000)
@@ -96,7 +109,12 @@ def run(send_email: bool = True, paper: bool = False):
     # --- Step 2: Run research on held tickers + default watchlist ---
     logger.info("Step 2/5: Running research analysis...")
     # Analyze held tickers + DEFAULT_WATCHLIST for new buy ideas
-    all_tickers = list(set(held_tickers + DEFAULT_WATCHLIST))
+    # Held names first, so they are always analysed even if the time budget
+    # cuts the long tail of the watchlist.
+    all_tickers = list(dict.fromkeys(held_tickers + DEFAULT_WATCHLIST))
+    # Research time budget: the scheduled job must finish well inside the
+    # guard's timeout even if the data source is slow or rate-limiting.
+    research_deadline = time.time() + RESEARCH_BUDGET_SECONDS
 
     collector = DataCollector()
     tech_analyzer = TechnicalAnalyzer()
@@ -109,7 +127,7 @@ def run(send_email: bool = True, paper: bool = False):
     logger.info(f"  Market data: {len(market_summary)} indicators")
 
     # Price + technicals
-    price_data = collector.get_batch_data(all_tickers)
+    price_data = collector.get_batch_data(all_tickers, deadline=research_deadline)
     technical_results = []
     for ticker in all_tickers:
         df = price_data.get(ticker)
@@ -120,7 +138,8 @@ def run(send_email: bool = True, paper: bool = False):
     logger.info(f"  Technical analysis: {len(technical_results)} tickers")
 
     # Fundamentals
-    fundamentals_raw = collector.get_batch_fundamentals(all_tickers)
+    fundamentals_raw = collector.get_batch_fundamentals(
+        all_tickers, deadline=research_deadline + FUNDAMENTALS_BUDGET_SECONDS)
     fundamental_results = []
     for ticker in all_tickers:
         fund = fundamentals_raw.get(ticker)
@@ -186,8 +205,6 @@ def run(send_email: bool = True, paper: bool = False):
         else:
             logger.warning("  Email not sent — check credentials")
 
-    advisor.close()
-
     elapsed = time.time() - start_time
     logger.info(f"=== Complete in {elapsed:.1f}s ===")
 
@@ -230,7 +247,19 @@ def main():
     parser.add_argument("--paper", action="store_true", help="Use paper trading account")
     args = parser.parse_args()
 
-    run(send_email=not args.no_email, paper=args.paper)
+    code = 0
+    try:
+        run(send_email=not args.no_email, paper=args.paper)
+    except Exception:
+        logger.exception("Portfolio pipeline failed")
+        code = 1
+    finally:
+        # Hard exit: a lingering MooMoo SDK thread must never keep this process
+        # alive after the work is done (that is what made the job time out).
+        logging.shutdown()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(code)
 
 
 if __name__ == "__main__":

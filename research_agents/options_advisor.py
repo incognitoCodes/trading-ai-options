@@ -43,6 +43,10 @@ from research_agents.config import (
     OPTIONS_COVERED_CALL_MIN_POP,
     OPTIONS_PUT_REQUIRE_DIP,
     OPTIONS_PUT_DIP_PCT,
+    OPTIONS_MAX_CONFIRM,
+    OPTIONS_RISK_PER_TRADE,
+    OPTIONS_MAX_DEPLOY,
+    OPTIONS_MAX_PER_SECTOR,
     OPTIONS_MAX_BID_ASK_PCT,
     OPTIONS_USE_MOOMOO_REALTIME,
     OPTIONS_UNIVERSE_NAME,
@@ -243,11 +247,29 @@ class OptionsAdvisor:
             macro_events_before, high_impact_macro_before,
         )
 
+        from research_agents import edge as _edge
         rt_available = bool(realtime and getattr(realtime, "is_connected", False))
         n_candidates = 0
         n_confirmed = 0
         n_high_prob = 0
         as_of = None
+
+        # Shortlist: confirm only the best trades by expert score (plus every
+        # covered call) on the live book — confirming hundreds would be slow
+        # and the low-edge tail is never traded anyway.
+        ranked = []
+        for r in results:
+            for t in r.get("trades", []) + r.get("weekly_trades", []):
+                if t.get("strategy") in ("EVENT_WARNING",):
+                    continue
+                if t.get("strategy") == "COVERED_CALL":
+                    continue
+                if not r.get("iv_level_pass"):
+                    continue
+                ranked.append(t)
+        ranked.sort(key=lambda t: t.get("expert_score") or -1e9, reverse=True)
+        shortlist = {id(t) for t in ranked[:OPTIONS_MAX_CONFIRM]
+                     if (t.get("expert_score") or 0) > 0}
 
         for r in results:
             iv_pass = r.get("iv_level_pass")
@@ -286,7 +308,9 @@ class OptionsAdvisor:
                 trade["sector_note"] = r.get("sector_note", "")
 
                 conf = None
-                if rt_available:
+                shortlisted = (trade.get("strategy") == "COVERED_CALL"
+                               or id(trade) in shortlist)
+                if rt_available and shortlisted:
                     try:
                         conf = realtime.confirm_trade(trade, ticker, spot=spot_used)
                     except Exception as e:
@@ -317,11 +341,15 @@ class OptionsAdvisor:
                     trade["real_atm_iv"] = real_iv
                     # Recompute POP on the confirmed premium + real ATM IV
                     trade["pop"] = self._recompute_pop(trade, spot_used, real_iv)
+                    # Re-judge on the confirmed credit and live implied vol.
+                    trade["edge_info"] = _edge.trade_edge(trade, spot_used, real_iv, hv_20)
+                    trade["expert_score"] = _edge.expert_score(trade, r)
                 else:
                     trade["premium_source"] = (
                         "yfinance (indicative — OpenD offline)"
                         if rt_available is False
-                        else "yfinance (indicative — not confirmed)"
+                        else ("yfinance (indicative — not confirmed)" if shortlisted
+                              else "not shortlisted (lower edge)")
                     )
                     trade["confirmed"] = False
                     trade["real_atm_iv"] = real_iv
@@ -390,16 +418,24 @@ class OptionsAdvisor:
         if not trade.get("confirmed"):
             return False, ["premium not confirmed on MooMoo real-time book"]
 
+        # Optional POP floor (OPTIONS_MIN_POP, off by default): the judgment
+        # below — are we paid more than fair value? — replaces fixed bars.
         pop = trade.get("pop")
-        macro_hi = trade.get("macro_high_impact") or []
-        min_pop = OPTIONS_MIN_POP + (2.0 if macro_hi else 0.0)
-        if pop is None:
-            return False, ["no POP"]
-        if pop < min_pop:
-            reasons.append(
-                f"POP {pop:.0f}% < required {min_pop:.0f}%"
-                + (" (raised for macro event)" if macro_hi else "")
-            )
+        if OPTIONS_MIN_POP > 0 and pop is not None and pop < OPTIONS_MIN_POP:
+            reasons.append(f"POP {pop:.0f}% < your {OPTIONS_MIN_POP:.0f}% floor")
+
+        # The core test: only sell premium when the credit beats fair value on
+        # our volatility forecast. Covered calls are exempt — they are income on
+        # shares you hold, governed by the keep-your-shares strike rule.
+        if trade.get("strategy") != "COVERED_CALL":
+            e = trade.get("edge_info")
+            if not e:
+                reasons.append("could not price fair value")
+            elif e["ev_per_contract"] <= 0:
+                reasons.append(
+                    f"not paid enough: credit is ${-e['edge']:.2f}/sh below fair "
+                    f"value (EV ${e['ev_per_contract']:,.0f}/contract)"
+                )
 
         # Sell puts only into a recent dip on a name unlikely to keep falling.
         if (
@@ -433,321 +469,145 @@ class OptionsAdvisor:
     def build_weekly_portfolio(
         self,
         results: list[dict],
-        target_premium: float = 5000.0,
+        buying_power: Optional[float] = None,
         max_contracts: int = 30,
-        max_per_ticker: int = 10,
+        max_per_ticker: int = 5,
         max_trades: int = 10,
     ) -> dict:
-        """Build a curated weekly trade portfolio targeting $5K+ premium.
+        """Pick premium-selling trades to maximise expected profit for the risk.
 
-        Selects the best trades from analyzed results, prioritizing:
-        1. High reward/risk ratio (defined-risk spreads preferred)
-        2. Diversification across tickers
-        3. Hitting the target within contract limit
-
-        Args:
-            results: list of analyzed ticker dicts (from analyze_options)
-            target_premium: weekly premium income target in dollars
-            max_contracts: maximum total contracts (margin constraint)
-            max_per_ticker: max contracts allocated to one ticker
-
-        Returns:
-            dict with trades list, totals, and target metrics.
+        No income target. Every trade that cleared the gate (confirmed on the
+        live book, liquid, no earnings before expiry, credit above fair value)
+        is ranked by expert score — risk-adjusted edge with a trend read — and
+        taken best first. Sizing is by risk, the way a professional book is run:
+          - each trade risks at most OPTIONS_RISK_PER_TRADE of buying power;
+          - total new risk is capped at OPTIONS_MAX_DEPLOY of buying power,
+            leaving dry powder to defend or roll positions in a selloff;
+          - without a buying-power reading, each trade is 1 contract.
+        Covered calls are handled separately (share-backed, see
+        build_two_part_portfolio).
         """
-        # Collect all viable trade candidates. Post-gate, the portfolio is
-        # filled ONLY with high-probability trades that were confirmed on the
-        # real MooMoo book (see confirm_and_gate). We consider weekly trades
-        # first (DTE ≤ 9, the "$5K/week" cadence) but fall back to any gated
-        # trade so the target can still be pursued on quiet weeks.
-        candidates = []
-        seen_keys: set = set()
+        per_trade = buying_power * OPTIONS_RISK_PER_TRADE if buying_power else None
+        deploy_cap = buying_power * OPTIONS_MAX_DEPLOY if buying_power else None
+
+        candidates, seen = [], set()
         for r in results:
-            if not r.get("iv_level_pass"):
-                continue
-            if r.get("premium_score", 0) < OPTIONS_MIN_PREMIUM_SCORE:
-                continue
-            weekly = r.get("weekly_trades") or []
-            regular = r.get("trades") or []
-            # Weekly first, then all other gated trades (any DTE). The
-            # high-probability gate + dedup below are the real controls — a
-            # gated mid-term credit spread is still valid weekly income and
-            # must not be dropped just for sitting outside the weekly window.
-            trade_list = weekly + regular
-            for trade in trade_list:
-                if trade.get("strategy") == "EVENT_WARNING":
+            for trade in (r.get("weekly_trades") or []) + (r.get("trades") or []):
+                strat = trade.get("strategy")
+                if strat in ("EVENT_WARNING", "COVERED_CALL"):
                     continue
-                if trade.get("strategy") == "COVERED_CALL":
-                    continue  # placed first by the covered-call priority pass
-                if trade.get("premium", 0) <= 0:
+                if not trade.get("high_prob") or (trade.get("premium") or 0) <= 0:
                     continue
-                # HIGH-PROBABILITY GATE — only confirmed, gated trades qualify.
-                if not trade.get("high_prob"):
+                e = trade.get("edge_info") or {}
+                if (e.get("ev_per_contract") or 0) <= 0:
                     continue
-                key = (
-                    r["ticker"], trade.get("strategy"),
-                    trade.get("expiry"), trade.get("strike"),
-                )
-                if key in seen_keys:
+                key = (r["ticker"], strat, trade.get("expiry"), trade.get("strike"))
+                if key in seen:
                     continue
-                seen_keys.add(key)
-                pop = trade.get("pop")
-
-                premium_per_contract = trade["premium"] * 100
-                max_profit = trade.get("max_profit", 0)
-                max_loss = trade.get("max_loss", 0)
-
-                if max_loss <= 0 or max_profit <= 0:
-                    continue
-                # These trades already cleared the high-probability gate
-                # (POP ≥ 50%, liquid, no binary event). High-POP credit
-                # spreads inherently risk more than they collect (a 30-delta
-                # put spread is ~1:4), so we DON'T impose the old 2× R/R cap
-                # here — that would reject exactly the trades the gate surfaces.
-                # We only block pathological tail-risk selling (max loss > 8×
-                # the credit), where a single loss wipes out many wins.
-                if max_loss > max_profit * 8:
-                    continue
-
-                rr_ratio = max_profit / max_loss
-
+                seen.add(key)
+                mp, ml = trade.get("max_profit", 0), trade.get("max_loss", 0)
                 candidates.append({
-                    "ticker": r["ticker"],
-                    "current_price": r["current_price"],
-                    "strategy": trade["strategy"],
-                    "strategy_display": trade["strategy_display"],
-                    "action": trade["action"],
-                    "strike": trade.get("strike", 0),
-                    "expiry": trade.get("expiry", ""),
-                    "dte": trade.get("dte", 0),
-                    "premium_per_share": trade["premium"],
-                    "premium_per_contract": round(premium_per_contract, 2),
-                    "max_profit_per_contract": max_profit,
-                    "max_loss_per_contract": max_loss,
-                    "rr_ratio": round(rr_ratio, 3),
-                    "breakeven": trade.get("breakeven", 0),
-                    "pop": pop,
+                    "ticker": r["ticker"], "current_price": r["current_price"],
+                    "strategy": strat, "strategy_display": trade["strategy_display"],
+                    "action": trade["action"], "strike": trade.get("strike", 0),
+                    "expiry": trade.get("expiry", ""), "dte": trade.get("dte", 0),
+                    "premium_per_contract": round(trade["premium"] * 100, 2),
+                    "max_profit_per_contract": mp, "max_loss_per_contract": ml,
+                    "rr_ratio": round(mp / ml, 3) if ml else 0,
+                    "pop": trade.get("pop"),
                     "expected_move_pct": trade.get("expected_move_pct"),
                     "daily_move_pct": trade.get("daily_move_pct") or r.get("daily_move_pct"),
                     "events_before_expiry": r.get("upcoming_events", []),
-                    "score": r["premium_score"],
-                    "atm_iv": r.get("atm_iv"),
+                    "score": r.get("premium_score", 0),
                     "iv_premium": r.get("iv_premium"),
-                    "hold_quality": (r.get("hold_quality") or {}).get("score") or 50,
+                    "expert_score": trade.get("expert_score") or 0,
+                    "edge_info": e,
+                    "risk_per_contract": e.get("capital_at_risk") or ml or 0,
+                    "sector": r.get("sector"),
                 })
+        candidates.sort(key=lambda c: c["expert_score"], reverse=True)
 
-        if not candidates:
-            return {
-                "trades": [],
-                "total_premium": 0,
-                "total_contracts": 0,
-                "target": target_premium,
-                "pct_of_target": 0,
-                "max_contracts": max_contracts,
-                "total_max_loss": 0,
-            }
-
-        # ---- Risk-tier diversification ----
-        # Split candidates into buckets by risk profile so portfolio blends
-        # aggressive premium generators with conservative defined-risk trades.
-        AGGRESSIVE = {"IRON_BUTTERFLY"}
-        MODERATE = {"IRON_CONDOR", "JADE_LIZARD"}
-        CONSERVATIVE = {"CREDIT_PUT_SPREAD", "BEAR_CALL_SPREAD", "CASH_SECURED_PUT"}
-
-        risk_label = {}
-        for s in AGGRESSIVE:
-            risk_label[s] = "aggressive"
-        for s in MODERATE:
-            risk_label[s] = "moderate"
-        for s in CONSERVATIVE:
-            risk_label[s] = "conservative"
-
-        def _sort_key(x):
-            # Reward/risk first, then hold-quality (a name you'd be glad to own
-            # if assigned floats up), then premium score.
-            return (x["rr_ratio"], x.get("hold_quality", 50), x["score"])
-
-        buckets: dict[str, list] = {
-            "aggressive": sorted(
-                [c for c in candidates if c["strategy"] in AGGRESSIVE],
-                key=_sort_key, reverse=True,
-            ),
-            "moderate": sorted(
-                [c for c in candidates if c["strategy"] in MODERATE],
-                key=_sort_key, reverse=True,
-            ),
-            "conservative": sorted(
-                [c for c in candidates if c["strategy"] in CONSERVATIVE],
-                key=_sort_key, reverse=True,
-            ),
-        }
-
-        # Target allocation: ~40% aggressive, ~30% moderate, ~30% conservative
-        # (by premium contribution, not by count)
-        tier_targets = {
-            "aggressive": 0.40,
-            "moderate": 0.30,
-            "conservative": 0.30,
-        }
-
-        # Greedy multi-tier allocation
         portfolio: list[dict] = []
-        total_premium = 0.0
+        total_premium = total_ev = deployed = total_max_loss = 0.0
         total_contracts = 0
-        total_max_loss = 0.0
-        used_tickers: dict[str, int] = {}
-        tier_premium: dict[str, float] = {
-            "aggressive": 0.0,
-            "moderate": 0.0,
-            "conservative": 0.0,
-        }
-        # Track consumed indices per bucket
-        bucket_idx: dict[str, int] = {
-            "aggressive": 0,
-            "moderate": 0,
-            "conservative": 0,
-        }
+        used: dict[str, int] = {}
+        per_sector: dict[str, int] = {}
+        tier_premium = {"aggressive": 0.0, "moderate": 0.0, "conservative": 0.0}
 
-        def _pick_next_tier() -> str | None:
-            """Pick the tier that is furthest below its target allocation."""
-            best_tier = None
-            best_gap = -999.0
-            for tier, target_pct in tier_targets.items():
-                if bucket_idx[tier] >= len(buckets[tier]):
-                    continue  # exhausted
-                current_pct = (
-                    tier_premium[tier] / total_premium
-                    if total_premium > 0 else 0.0
-                )
-                gap = target_pct - current_pct
-                if gap > best_gap:
-                    best_gap = gap
-                    best_tier = tier
-            return best_tier
-
-        MAX_ITERS = len(candidates) * 2  # safety
-        iters = 0
-        while (
-            total_contracts < max_contracts
-            and len(portfolio) < max_trades
-            and iters < MAX_ITERS
-        ):
-            iters += 1
-            # Don't overshoot target by more than 60%
-            if total_premium >= target_premium * 1.6 and len(portfolio) >= 5:
+        for c in candidates:
+            if len(portfolio) >= max_trades or total_contracts >= max_contracts:
                 break
-
-            tier = _pick_next_tier()
-            if tier is None:
-                break  # all buckets exhausted
-
-            # Find the next unused candidate in this tier
-            cand = None
-            while bucket_idx[tier] < len(buckets[tier]):
-                c = buckets[tier][bucket_idx[tier]]
-                bucket_idx[tier] += 1
-                tk = c["ticker"]
-                if used_tickers.get(tk, 0) < max_per_ticker:
-                    cand = c
-                    break
-
-            if cand is None:
-                # This tier is exhausted; mark it so we skip it
-                bucket_idx[tier] = len(buckets[tier])
+            tk = c["ticker"]
+            room = min(max_per_ticker - used.get(tk, 0), max_contracts - total_contracts)
+            risk_pc = c["risk_per_contract"]
+            if room < 1 or risk_pc <= 0:
                 continue
+            # Concentration: several trades in one sector are one bet, not many.
+            sec = c.get("sector")
+            if sec and per_sector.get(sec, 0) >= OPTIONS_MAX_PER_SECTOR:
+                continue
+            n = int(per_trade // risk_pc) if per_trade else 1
+            if deploy_cap is not None:
+                n = min(n, int((deploy_cap - deployed) // risk_pc))
+            n = min(n, room)
+            if n < 1:
+                continue   # too large for the risk budget; a smaller trade may fit
 
-            ticker = cand["ticker"]
-            ticker_used = used_tickers.get(ticker, 0)
-
-            remaining_contracts = max_contracts - total_contracts
-            remaining_premium = target_premium - total_premium
-
-            if remaining_premium > 0:
-                n_needed = max(
-                    1,
-                    int(remaining_premium / cand["premium_per_contract"]) + 1,
-                )
-            else:
-                n_needed = 1
-
-            # For conservative trades, allow more contracts to hit premium target
-            n_contracts = min(
-                n_needed,
-                remaining_contracts,
-                max_per_ticker - ticker_used,
+            tier = self._TIER_OF.get(c["strategy"], "moderate")
+            ev = c["edge_info"].get("ev_per_contract", 0) * n
+            remark = self._portfolio_remark(c, tier)
+            remark += (
+                f" · Edge {c['edge_info'].get('edge_pct', 0):.0f}% of credit, "
+                f"EV ${ev:,.0f}"
             )
-            n_contracts = max(1, n_contracts)
-
-            trade_premium = round(n_contracts * cand["premium_per_contract"], 2)
-            trade_max_loss = round(
-                n_contracts * cand["max_loss_per_contract"], 2,
-            )
-            trade_max_profit = round(
-                n_contracts * cand["max_profit_per_contract"], 2,
-            )
-
-            tier_key = risk_label.get(cand["strategy"], "conservative")
-            remark = self._portfolio_remark(cand, tier_key)
-
             portfolio.append({
-                "ticker": cand["ticker"],
-                "current_price": cand["current_price"],
-                "strategy": cand["strategy"],
-                "strategy_display": cand["strategy_display"],
-                "action": cand["action"],
-                "expiry": cand["expiry"],
-                "dte": cand["dte"],
-                "contracts": n_contracts,
-                "premium_per_contract": cand["premium_per_contract"],
-                "total_premium": trade_premium,
-                "max_profit_per_contract": cand["max_profit_per_contract"],
-                "max_loss_per_contract": cand["max_loss_per_contract"],
-                "total_max_profit": trade_max_profit,
-                "total_max_loss": trade_max_loss,
-                "rr_ratio": cand["rr_ratio"],
-                "pop": cand.get("pop"),
-                "expected_move_pct": cand.get("expected_move_pct"),
-                "daily_move_pct": cand.get("daily_move_pct"),
+                "ticker": tk, "current_price": c["current_price"],
+                "strategy": c["strategy"], "strategy_display": c["strategy_display"],
+                "action": c["action"], "expiry": c["expiry"], "dte": c["dte"],
+                "contracts": n,
+                "premium_per_contract": c["premium_per_contract"],
+                "total_premium": round(n * c["premium_per_contract"], 2),
+                "max_profit_per_contract": c["max_profit_per_contract"],
+                "max_loss_per_contract": c["max_loss_per_contract"],
+                "total_max_profit": round(n * c["max_profit_per_contract"], 2),
+                "total_max_loss": round(n * c["max_loss_per_contract"], 2),
+                "rr_ratio": c["rr_ratio"], "pop": c["pop"],
+                "expected_move_pct": c.get("expected_move_pct"),
+                "daily_move_pct": c.get("daily_move_pct"),
                 "events_before_expiry": [
-                    e.get("event", "") for e in cand.get("events_before_expiry", [])
-                    if e.get("days_away", 999) <= cand.get("dte", 9) + 1
+                    ev_.get("event", "") for ev_ in c.get("events_before_expiry", [])
+                    if ev_.get("days_away", 999) <= c.get("dte", 9) + 1
                 ],
-                "score": cand["score"],
-                "remark": remark,
-                "risk_tier": tier_key,
+                "score": c["score"], "expert_score": c["expert_score"],
+                "expected_value": round(ev, 2),
+                "capital_at_risk": round(n * risk_pc, 2),
+                "annualized_ror_pct": c["edge_info"].get("annualized_ror_pct"),
+                "remark": remark, "risk_tier": tier,
             })
-
-            total_premium += trade_premium
-            total_contracts += n_contracts
-            total_max_loss += trade_max_loss
-            tier_premium[tier_key] += trade_premium
-            used_tickers[ticker] = ticker_used + n_contracts
-
-        # Sort portfolio by risk tier for display: conservative → moderate → aggressive
-        tier_order = {"conservative": 0, "moderate": 1, "aggressive": 2}
-        portfolio.sort(
-            key=lambda t: (
-                tier_order.get(t.get("risk_tier", ""), 1),
-                -t["rr_ratio"],
-            ),
-        )
+            total_premium += n * c["premium_per_contract"]
+            total_ev += ev
+            deployed += n * risk_pc
+            total_max_loss += n * c["max_loss_per_contract"]
+            total_contracts += n
+            tier_premium[tier] += n * c["premium_per_contract"]
+            used[tk] = used.get(tk, 0) + n
+            if sec:
+                per_sector[sec] = per_sector.get(sec, 0) + 1
 
         return {
             "trades": portfolio,
             "total_premium": round(total_premium, 2),
+            "total_expected_value": round(total_ev, 2),
+            "capital_at_risk": round(deployed, 2),
             "total_contracts": total_contracts,
-            "target": target_premium,
-            "pct_of_target": round(
-                total_premium / target_premium * 100, 1,
-            ) if target_premium > 0 else 0,
-            "max_contracts": max_contracts,
             "total_max_loss": round(total_max_loss, 2),
-            "tier_breakdown": {
-                k: round(v, 2) for k, v in tier_premium.items()
-            },
+            "max_contracts": max_contracts,
+            "buying_power": buying_power,
+            "tier_breakdown": {k: round(v, 2) for k, v in tier_premium.items()},
         }
 
     # ------------------------------------------------------------------ #
-    # Two-part portfolio: Part 1 (high-conviction) + Part 2 (target fillers)
+    # New-trade portfolio: covered calls first, then best edge by risk
     # ------------------------------------------------------------------ #
     _TIER_OF = {
         "IRON_BUTTERFLY": "aggressive",
@@ -835,189 +695,62 @@ class OptionsAdvisor:
     def build_two_part_portfolio(
         self,
         results: list[dict],
-        target: float = 4000.0,
+        buying_power: Optional[float] = None,
         max_contracts: int = 30,
         max_per_ticker: int = 5,
-        fill_min_pop: float = None,
         max_trades: int = 10,
     ) -> dict:
-        """Build a two-part weekly portfolio toward `target` (default $4K).
+        """Full set of new trades: covered calls first, then the best-edge
+        premium-selling trades sized by risk.
 
-        Part 1 — CORE: only trades that cleared the full high-probability gate
-                 (POP ≥ 50%, liquid, no binary event). Real-premium.
-        Part 2 — FILL: if the core falls short of the target, top it up with
-                 confirmed real-premium trades that JUST missed the gate
-                 (fill_min_pop ≤ POP < OPTIONS_MIN_POP, still liquid, no
-                 earnings before expiry). Clearly labelled lower-conviction.
-
-        Returns a dict with core_trades / fill_trades and combined totals. The
-        `trades` key holds core+fill for any single-list consumer.
+        Covered calls on free shares lead (income on stock you hold; they use
+        no buying power). The rest of the slots go to build_weekly_portfolio.
+        There is no income target and no "filler" tier: a trade that failed an
+        essential check is never added just to reach a number.
         """
-        if fill_min_pop is None:
-            # Fillers sit just below the core POP bar, keeping the same
-            # 15-point band the gate has used historically, so Part 2 stays
-            # coherent whenever the core bar moves via OPTIONS_MIN_POP.
-            fill_min_pop = max(OPTIONS_MIN_POP - 15.0, 0.0)
-
-        # ---- Priority: covered calls on held names (easy-money income) ----
-        # These are written first, before any premium-selling core trade, and
-        # they consume from the same contract and trade-count budgets.
-        covered_trades = self._collect_covered_calls(
+        covered = self._collect_covered_calls(
             results, max_trades=max_trades, max_contracts=max_contracts,
             max_per_ticker=max_per_ticker,
         )
-        cc_premium = round(sum(t["total_premium"] for t in covered_trades), 2)
-        cc_contracts = sum(t["contracts"] for t in covered_trades)
-        cc_max_loss = round(sum(t["total_max_loss"] for t in covered_trades), 2)
+        cc_contracts = sum(t["contracts"] for t in covered)
+        cc_premium = sum(t["total_premium"] for t in covered)
+        cc_ev = 0.0
+        by_key = {}
+        for r in results:
+            for t in (r.get("trades") or []) + (r.get("weekly_trades") or []):
+                if t.get("strategy") == "COVERED_CALL":
+                    by_key[(r["ticker"], t.get("expiry"))] = t
+        for t in covered:
+            src = by_key.get((t["ticker"], t.get("expiry"))) or {}
+            ev_pc = (src.get("edge_info") or {}).get("ev_per_contract")
+            if ev_pc is not None:
+                t["expected_value"] = round(ev_pc * t["contracts"], 2)
+                cc_ev += t["expected_value"]
+            t["part"] = "core"
 
-        # ---- Part 1b: premium-selling core on the remaining budget ----
         core = self.build_weekly_portfolio(
-            results, target_premium=max(0.0, target - cc_premium),
+            results, buying_power=buying_power,
             max_contracts=max(0, max_contracts - cc_contracts),
             max_per_ticker=max_per_ticker,
-            max_trades=max(0, max_trades - len(covered_trades)),
+            max_trades=max(0, max_trades - len(covered)),
         )
         for t in core["trades"]:
             t["part"] = "core"
-
-        # Covered calls lead the core list (top priority).
-        core_list = covered_trades + core["trades"]
-
-        # Combined core + fill trade count is capped at max_trades. Core (with
-        # covered calls first) fills these slots; fillers only top up the rest.
-        trades_left = max(0, max_trades - len(core_list))
-
-        used_keys = {
-            (t["ticker"], t["strategy"], t.get("expiry"), t.get("action"))
-            for t in core_list
-        }
-        used_tickers: dict[str, int] = {}
-        for t in core_list:
-            used_tickers[t["ticker"]] = used_tickers.get(t["ticker"], 0) + t["contracts"]
-
-        core_premium = round(core["total_premium"] + cc_premium, 2)
-        core_contracts = core["total_contracts"] + cc_contracts
-        core_max_loss = round(core["total_max_loss"] + cc_max_loss, 2)
-
-        remaining = target - core_premium
-        contracts_left = max_contracts - core_contracts
-
-        # ---- collect FILL candidates (confirmed near-misses) ----
-        fills: list[dict] = []
-        for r in results:
-            if not r.get("iv_level_pass"):
-                continue
-            events = r.get("upcoming_events", [])
-            for trade in (r.get("weekly_trades") or []) + (r.get("trades") or []):
-                if trade.get("strategy") == "EVENT_WARNING":
-                    continue
-                if trade.get("strategy") == "COVERED_CALL":
-                    continue          # covered calls are core-only, never fillers
-                if not trade.get("confirmed"):
-                    continue          # fillers must still be real-premium priced
-                if trade.get("high_prob"):
-                    continue          # already eligible for core
-                pop = trade.get("pop")
-                if pop is None or pop < fill_min_pop:
-                    continue
-                if (trade.get("min_oi") or 0) < OPTIONS_MIN_OPEN_INTEREST:
-                    continue
-                if (trade.get("worst_spread_pct") or 1.0) > OPTIONS_MAX_BID_ASK_PCT:
-                    continue
-                dte = trade.get("dte", 30)
-                if any(
-                    e.get("event") == "Earnings Report"
-                    and e.get("days_away", 999) <= dte
-                    for e in events
-                ):
-                    continue          # never fill with binary earnings risk
-                mp = trade.get("max_profit", 0)
-                ml = trade.get("max_loss", 0)
-                if mp <= 0 or ml <= 0 or ml > mp * 8:
-                    continue
-                key = (r["ticker"], trade["strategy"], trade.get("expiry"), trade.get("action"))
-                if key in used_keys:
-                    continue
-                fills.append({
-                    "ticker": r["ticker"], "current_price": r["current_price"],
-                    "strategy": trade["strategy"],
-                    "strategy_display": trade["strategy_display"],
-                    "action": trade["action"], "expiry": trade.get("expiry", ""),
-                    "dte": dte, "premium_per_contract": round(trade["premium"] * 100, 2),
-                    "max_profit_per_contract": mp, "max_loss_per_contract": ml,
-                    "rr_ratio": round(mp / ml, 3), "pop": pop,
-                    "score": r["premium_score"],
-                    "daily_move_pct": trade.get("daily_move_pct") or r.get("daily_move_pct"),
-                    "events_before_expiry": r.get("upcoming_events", []),
-                    "key": key,
-                })
-
-        # Best fillers first: highest POP, then best reward/risk
-        fills.sort(key=lambda c: (c["pop"], c["rr_ratio"]), reverse=True)
-
-        fill_trades: list[dict] = []
-        fill_premium = 0.0
-        fill_contracts = 0
-        fill_max_loss = 0.0
-
-        for c in fills:
-            if remaining <= 0 or contracts_left <= 0 or len(fill_trades) >= trades_left:
-                break
-            tk = c["ticker"]
-            tused = used_tickers.get(tk, 0)
-            if tused >= max_per_ticker:
-                continue
-            n_need = max(1, int(remaining / c["premium_per_contract"]) + 1)
-            n = max(1, min(n_need, contracts_left, max_per_ticker - tused))
-            tprem = round(n * c["premium_per_contract"], 2)
-            tml = round(n * c["max_loss_per_contract"], 2)
-            tmp = round(n * c["max_profit_per_contract"], 2)
-            tier = self._TIER_OF.get(c["strategy"], "moderate")
-            fill_trades.append({
-                "ticker": c["ticker"], "current_price": c["current_price"],
-                "strategy": c["strategy"], "strategy_display": c["strategy_display"],
-                "action": c["action"], "expiry": c["expiry"], "dte": c["dte"],
-                "contracts": n, "premium_per_contract": c["premium_per_contract"],
-                "total_premium": tprem,
-                "max_profit_per_contract": c["max_profit_per_contract"],
-                "max_loss_per_contract": c["max_loss_per_contract"],
-                "total_max_profit": tmp, "total_max_loss": tml,
-                "rr_ratio": c["rr_ratio"], "pop": c["pop"],
-                "daily_move_pct": c.get("daily_move_pct"),
-                "events_before_expiry": [
-                    e.get("event", "") for e in c.get("events_before_expiry", [])
-                    if e.get("days_away", 999) <= c["dte"] + 1
-                ],
-                "score": c["score"], "risk_tier": tier, "part": "fill",
-                "remark": f"⚑ Target filler — POP {c['pop']:.0f}% (below {OPTIONS_MIN_POP:.0f}% bar)",
-            })
-            remaining -= tprem
-            contracts_left -= n
-            fill_premium += tprem
-            fill_contracts += n
-            fill_max_loss += tml
-            used_tickers[tk] = tused + n
-            used_keys.add(c["key"])
-
-        combined_premium = round(core_premium + fill_premium, 2)
+        trades = covered + core["trades"]
         return {
-            "trades": core_list + fill_trades,
-            "core_trades": core_list,
-            "covered_call_trades": covered_trades,
-            "fill_trades": fill_trades,
-            "core_premium": round(core_premium, 2),
-            "fill_premium": round(fill_premium, 2),
-            "total_premium": combined_premium,
-            "core_contracts": core_contracts,
-            "fill_contracts": fill_contracts,
-            "total_contracts": core_contracts + fill_contracts,
-            "target": target,
-            "core_pct_of_target": round(core_premium / target * 100, 1) if target > 0 else 0,
-            "pct_of_target": round(combined_premium / target * 100, 1) if target > 0 else 0,
+            "trades": trades,
+            "core_trades": trades,
+            "covered_call_trades": covered,
+            "fill_trades": [],
+            "total_premium": round(cc_premium + core["total_premium"], 2),
+            "total_expected_value": round(cc_ev + core["total_expected_value"], 2),
+            "capital_at_risk": core["capital_at_risk"],
+            "total_contracts": cc_contracts + core["total_contracts"],
+            "total_max_loss": round(
+                core["total_max_loss"] + sum(t["total_max_loss"] for t in covered), 2),
             "max_contracts": max_contracts,
-            "total_max_loss": round(core_max_loss + fill_max_loss, 2),
+            "buying_power": buying_power,
             "tier_breakdown": core.get("tier_breakdown", {}),
-            "fill_min_pop": fill_min_pop,
         }
 
     @staticmethod
@@ -1321,12 +1054,16 @@ class OptionsAdvisor:
         # regardless of the IV-level screen — it is income on stock you own —
         # but still subject to liquidity, no-earnings, POP and confirmation
         # downstream. Prioritized in the portfolio as the "easy money" play.
-        if holding and int(holding.get("shares", 0)) >= 100:
+        # Only shares with no call already written on them are available
+        # (free_shares); writing beyond that would leave calls uncovered.
+        free_shares = int((holding or {}).get(
+            "free_shares", (holding or {}).get("shares", 0)))
+        if holding and free_shares >= 100:
             cc_chain = chains.get("mid") or chains.get("near")
             if cc_chain and cc_chain.get("calls") is not None:
                 cc = self._covered_call_trade(
                     ticker, current_price, cc_chain["expiry"], cc_chain["dte"],
-                    cc_chain["calls"], int(holding["shares"]),
+                    cc_chain["calls"], free_shares,
                     atm_iv=atm_iv, cost_basis=holding.get("cost_price"),
                 )
                 if cc:
@@ -1406,6 +1143,18 @@ class OptionsAdvisor:
             primary["calls"], primary["puts"], current_price,
         )
         hold = _sent.hold_quality(price_df)
+
+        # Expert judgment: fair value / edge / EV for every trade, then a
+        # risk-adjusted, trend-aware score used for ranking.
+        from research_agents import edge as _edge
+        ctx = {"hold_quality": hold, "put_setup": put_setup,
+               "iv_rank": iv_rank, "options_positioning": options_positioning,
+               "upcoming_events": upcoming_events}
+        for trade in trades + weekly_trades:
+            if trade.get("strategy") == "EVENT_WARNING":
+                continue
+            trade["edge_info"] = _edge.trade_edge(trade, current_price, atm_iv, hv_20)
+            trade["expert_score"] = _edge.expert_score(trade, ctx)
 
         return {
             "ticker": ticker,
@@ -2711,8 +2460,9 @@ class OptionsAdvisor:
             "static_return_pct": round(static / (ref * 100) * 100, 2),
             "cost_basis": round(ref, 2),
             "rationale": (
-                f"You hold {int(shares)} {ticker}. Sell {contracts_possible}x the "
-                f"${strike:.0f} call ({otm_pct:.1f}% OTM) for ${bid:.2f}/share. "
+                f"Sell {contracts_possible}x the ${strike:.0f} call "
+                f"({otm_pct:.1f}% OTM) against {contracts_possible * 100} of your "
+                f"{ticker} shares for ${bid:.2f}/share. "
                 f"~{pop:.0f}% chance it expires worthless so you keep the shares and "
                 f"the premium; only ~{100 - pop:.0f}% chance of being called away, and "
                 f"if that happens you still sell at ${strike:.0f} for a "

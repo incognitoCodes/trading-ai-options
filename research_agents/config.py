@@ -98,7 +98,7 @@ OPTIONS_DTE_NEAR = (5, 14)        # Near-term expiry window (days)
 OPTIONS_DTE_MID = (14, 35)        # Mid-term / theta sweet spot
 OPTIONS_DTE_FAR = (35, 60)        # Far-term for term structure
 OPTIONS_MIN_OPEN_INTEREST = 100   # Min OI to consider a contract liquid
-OPTIONS_MIN_PREMIUM_SCORE = 30    # Min score to include in report
+OPTIONS_MIN_PREMIUM_SCORE = 0     # No premium-score floor: trades are judged on edge (research_agents/edge.py)
 HV_WINDOW_SHORT = 10              # 10-day realized vol
 HV_WINDOW_STANDARD = 20           # 20-day realized vol
 HV_WINDOW_LONG = 60               # 60-day realized vol
@@ -106,16 +106,15 @@ HV_WINDOW_LONG = 60               # 60-day realized vol
 # ---------------------------------------------------------------------------
 # Options Advisory — High-conviction screen (per Abhijit's spec)
 # ---------------------------------------------------------------------------
-# Only consider names whose ATM implied volatility LEVEL clears this bar.
-# Absolute annualized IV as a decimal (0.60 = 60%). This screen keeps the
-# focus on higher-vol names with richer raw premium while still surfacing
-# candidates on most days.
-OPTIONS_MIN_IV_LEVEL = float(os.environ.get("OPTIONS_MIN_IV_LEVEL", "0.60"))
+# Optional IV-level screen, OFF by default (0). Set e.g. 0.60 to consider only
+# names whose ATM implied volatility is at least 60%. Edge-based selection
+# (see OPTIONS_MAX_CONFIRM below) makes a fixed IV bar unnecessary.
+OPTIONS_MIN_IV_LEVEL = float(os.environ.get("OPTIONS_MIN_IV_LEVEL", "0"))
 
-# A trade is only RECOMMENDED if its probability of profit (computed on the
-# real MooMoo premium) clears this bar, plus liquidity and no binary
-# (earnings) event before expiry. Probability gate.
-OPTIONS_MIN_POP = float(os.environ.get("OPTIONS_MIN_POP", "50.0"))
+# Optional probability-of-profit floor in percent, OFF by default (0). Trades
+# must still be liquid, confirmed on the live book, free of earnings before
+# expiry, and priced above fair value (positive edge).
+OPTIONS_MIN_POP = float(os.environ.get("OPTIONS_MIN_POP", "0"))
 
 # Covered calls are income on shares you already hold, and the intent is to
 # KEEP the shares. This is the minimum probability (as a percent) that the
@@ -132,16 +131,24 @@ OPTIONS_COVERED_CALL_MIN_POP = float(
 # qualifies when the stock has dropped at least OPTIONS_PUT_DIP_PCT over the
 # last week or from its 20-day high AND is still above its 200-day average.
 # Set OPTIONS_PUT_REQUIRE_DIP=0 to allow put-selling in any regime.
-OPTIONS_PUT_REQUIRE_DIP = os.environ.get("OPTIONS_PUT_REQUIRE_DIP", "1") != "0"
+OPTIONS_PUT_REQUIRE_DIP = os.environ.get("OPTIONS_PUT_REQUIRE_DIP", "0") != "0"
 OPTIONS_PUT_DIP_PCT = float(os.environ.get("OPTIONS_PUT_DIP_PCT", "3.0"))
 
 # Worst-leg bid/ask spread (as % of mid) allowed for a trade to count as
 # liquid enough to recommend. Wider = the fill you actually get is uncertain.
 OPTIONS_MAX_BID_ASK_PCT = float(os.environ.get("OPTIONS_MAX_BID_ASK_PCT", "0.18"))
 
-# Weekly premium-income target for the two-part portfolio (Part 1 high-conviction
-# + Part 2 target fillers combine toward this).
-OPTIONS_WEEKLY_TARGET = float(os.environ.get("OPTIONS_WEEKLY_TARGET", "4000"))
+# No income target: the goal is maximum expected profit for the risk taken.
+# Trades are sized by risk, as a share of your MooMoo buying power:
+#   OPTIONS_RISK_PER_TRADE — the most one new trade may put at risk (5%);
+#   OPTIONS_MAX_DEPLOY     — the most all new trades together may put at risk
+#                            (50%), keeping the rest as dry powder to defend or
+#                            roll positions when the market moves against you.
+OPTIONS_RISK_PER_TRADE = float(os.environ.get("OPTIONS_RISK_PER_TRADE", "0.05"))
+OPTIONS_MAX_DEPLOY = float(os.environ.get("OPTIONS_MAX_DEPLOY", "0.50"))
+# Most new trades in any one sector: several short puts on chip names are one
+# bet on semiconductors, not several independent trades.
+OPTIONS_MAX_PER_SECTOR = int(os.environ.get("OPTIONS_MAX_PER_SECTOR", "3"))
 
 # Which stock universe the options advisory scans:
 #   "russell1000" (default, ~1,000 names), "sp500" (~500), or "blue_chips"
@@ -161,6 +168,14 @@ OPTIONS_MAX_RECOMMENDATIONS = int(os.environ.get("OPTIONS_MAX_RECOMMENDATIONS", 
 # This skips the option-chain fetch on names that would fail the liquidity gate
 # anyway. Set to 0 to disable and analyze the whole universe.
 OPTIONS_PREFILTER_TOP_N = int(os.environ.get("OPTIONS_PREFILTER_TOP_N", "300"))
+
+# How trades are chosen: no fixed bars. Each trade is priced at fair value on a
+# realized-volatility forecast (research_agents/edge.py); only trades whose
+# credit beats fair value can be recommended, ranked by risk-adjusted edge. The
+# IV-level screen, POP floor and dip rule above default to OFF and remain only
+# as optional knobs. This is how many of the best-scoring trades are confirmed
+# on the live MooMoo book each run:
+OPTIONS_MAX_CONFIRM = int(os.environ.get("OPTIONS_MAX_CONFIRM", "40"))
 
 # Pull ACTUAL premium from MooMoo OpenD real-time data (two-stage: yfinance
 # screens the universe, MooMoo confirms the shortlist at US market open).

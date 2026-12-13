@@ -35,6 +35,7 @@ class OptionsReportGenerator:
         macro_events: list[dict] = None,
         iv_min_level: float = 0.60,
         positions: list = None,
+        book_summary: dict = None,
     ) -> str:
         """Generate a complete HTML options advisory report.
 
@@ -151,7 +152,8 @@ class OptionsReportGenerator:
             gate_summary, options_results, iv_min_level,
         )
 
-        # Defend existing capital first — open option positions advisory
+        # Your options book: weekly income vs target, then defend open trades
+        html += self._book_section(book_summary)
         html += self._positions_section(positions)
 
         # Weekly Trade Portfolio (top of report)
@@ -252,16 +254,19 @@ class OptionsReportGenerator:
     <div style="background:{src_bg}; color:{src_fg}; border-radius:8px; padding:10px 14px; margin-bottom:10px;">
       {src_icon} {src_txt}
     </div>
-    <strong>1. IV screen &mdash;</strong> only names with ATM implied volatility
-    <strong>&gt; {iv_min_level*100:.0f}%</strong> (absolute level) are considered.
-    <strong>{n_names}</strong> name{'s' if n_names != 1 else ''} passed today.<br>
-    <strong>2. Real-time premium &mdash;</strong> the actual bid/ask of every leg
-    is pulled from MooMoo at the US open to compute the true net credit.<br>
-    <strong>3. High-probability gate &mdash;</strong> a trade is only recommended
-    if its POP (on the real premium) is <strong>&ge; {OPTIONS_MIN_POP:.0f}%</strong>,
-    the chain is liquid, and no earnings land before expiry.<br>
-    <strong>4. Event overlay &mdash;</strong> upcoming company, sector, and US
-    macro catalysts (FOMC/CPI/jobs) are checked against each expiry.
+    <strong>1. Universe &mdash;</strong> <strong>{n_names}</strong> liquid stocks and
+    ETFs scanned, plus every name you hold. No fixed IV, POP or score bars.<br>
+    <strong>2. Fair value &amp; edge &mdash;</strong> each trade is priced at fair
+    value on a volatility forecast built from what the stock is actually doing
+    (the higher of 20-day realized vol and 80% of implied). Only trades whose
+    credit beats fair value can be recommended.<br>
+    <strong>3. Expert ranking &mdash;</strong> trades are ranked by expected profit
+    per dollar at risk, adjusted the way a professional trader reads the tape:
+    IV rank, skew, trend and pullbacks, macro weeks, short-expiry gamma and
+    ex-dividend dates.<br>
+    <strong>4. Live confirmation &mdash;</strong> the best candidates are re-priced
+    on the MooMoo real-time book; they must be liquid and free of earnings
+    before expiry. Sizing is by risk against your buying power.<br>
   </div>
 </div>
 """
@@ -272,15 +277,57 @@ class OptionsReportGenerator:
         n = gs.get("candidates", 0)
         return f"""
 <div class="portfolio-section" style="border-color:#f57f17;">
-  <h2 style="color:#e65100; border-color:#f57f17;">No high-probability trades today</h2>
+  <h2 style="color:#e65100; border-color:#f57f17;">No new trades worth taking today</h2>
   <div style="font-size:13px; color:#555; line-height:1.7;">
-    Nothing cleared the full screen today: <strong>ATM IV &gt; {iv_min_level*100:.0f}%</strong>
-    &rarr; real-time premium confirmation &rarr; <strong>POP &ge; {OPTIONS_MIN_POP:.0f}%</strong> with
-    liquid strikes and no binary event before expiry.
-    {f'{n} candidate trade(s) were evaluated but none passed the probability gate.' if n else 'No names passed the IV level screen.'}
+    {f'{n} candidate trade(s) were evaluated.' if n else 'No candidates were evaluated.'}
+    None was both priced above fair value and confirmed as liquid on the live
+    book, without earnings before expiry.
     <br><br>
-    This is by design &mdash; the advisory only recommends when the odds are
-    genuinely in your favor. A quiet day is a valid signal to hold cash.
+    When the market is not overpaying for options, the profitable move is to
+    sell nothing new and manage what you already hold.
+  </div>
+</div>
+"""
+
+    def _book_section(self, s: dict) -> str:
+        """This week's banked premium plus the state of the open options book."""
+        if not s:
+            return ""
+        bp = s.get("buying_power")
+        upl = s.get("unrealized_pl", 0.0)
+        upl_color = "#2e7d32" if upl >= 0 else "#c62828"
+        uncovered = "".join(
+            f"<li><strong>{u['ticker']}</strong>: {u['shares']} shares, "
+            f"{u['short_calls']} call(s) written &mdash; room for "
+            f"<strong>{u['free_contracts']}</strong> more covered call(s)</li>"
+            for u in s.get("uncovered") or []
+        )
+        uncovered_html = (
+            '<div style="font-size:12.5px; margin-top:10px;"><strong>Shares '
+            'not yet working for you:</strong><ul style="margin:4px 0 0; '
+            f'padding-left:20px;">{uncovered}</ul></div>' if uncovered else ""
+        )
+        return f"""
+<div class="section" style="border-left:5px solid #1565c0;">
+  <h2>📒 Your Options Book &mdash; Week to Date</h2>
+  <div style="font-size:13px; color:#333; margin-bottom:6px;">
+    Net premium banked this week: <strong>${s.get('net_premium_week', 0):,.0f}</strong>
+    <span style="color:#888; font-size:11.5px;">
+      &mdash; sold ${s.get('premium_sold_week', 0):,.0f}, bought back
+      ${s.get('premium_bought_week', 0):,.0f}</span>
+  </div>
+  <div style="font-size:12.5px; color:#444;">
+    Open options: <strong>{s.get('n_positions', 0)}</strong> &nbsp;|&nbsp;
+    Need action today: <strong style="color:#c62828;">{s.get('n_action', 0)}</strong> &nbsp;|&nbsp;
+    On watch: <strong>{s.get('n_watch', 0)}</strong> &nbsp;|&nbsp;
+    Unrealized P&amp;L: <strong style="color:{upl_color};">${upl:,.0f}</strong> &nbsp;|&nbsp;
+    Premium still to decay on open shorts: <strong>${s.get('premium_left_to_decay', 0):,.0f}</strong>
+    {f" &nbsp;|&nbsp; Buying power: <strong>${bp:,.0f}</strong>" if bp is not None else ""}
+  </div>
+  {uncovered_html}
+  <div style="font-size:11px; color:#888; margin-top:8px;">
+    Premium on still-open shorts is not fully earned until they expire or are
+    closed. Banked premium is net of any buy-backs this week.
   </div>
 </div>
 """
@@ -300,6 +347,8 @@ class OptionsReportGenerator:
             "CLOSE / DEFEND NOW": ("#c62828", "#ffebee"),
             "CLOSE — SALVAGE": ("#c62828", "#ffebee"),
             "DEFEND — ROLL / HEDGE": ("#e65100", "#fff3e0"),
+            "ROLL UP-AND-OUT (KEEP SHARES)": ("#e65100", "#fff3e0"),
+            "FIX COVERAGE": ("#c62828", "#ffebee"),
             "TAKE PROFIT": ("#2e7d32", "#e8f5e9"),
             "HOLD & MONITOR": ("#f57f17", "#fff8e1"),
             "HOLD": ("#546e7a", "#eceff1"),
@@ -511,144 +560,46 @@ class OptionsReportGenerator:
         return html, i, running_total
 
     def _portfolio_section(self, portfolio: dict) -> str:
-        """Weekly trade portfolio summary — appears at the top of the report.
-
-        Renders two parts: Part 1 (high-conviction, gated) and Part 2
-        (target fillers), toward the weekly premium target.
-        """
+        """New trades: covered calls first, then best edge, sized by risk."""
         if not portfolio or not portfolio.get("trades"):
             return ""
-
         trades = portfolio["trades"]
-        core_trades = portfolio.get(
-            "core_trades", [t for t in trades if t.get("part") != "fill"]
+        total_prem = portfolio.get("total_premium", 0.0)
+        total_ev = portfolio.get("total_expected_value", 0.0)
+        at_risk = portfolio.get("capital_at_risk", 0.0)
+        bp = portfolio.get("buying_power")
+        n_cc = len(portfolio.get("covered_call_trades") or [])
+        rows, _, _ = self._portfolio_rows(trades, 1, 0.0)
+        deploy_txt = (
+            f"{at_risk / bp * 100:.0f}% of buying power" if bp else "1 contract each "
+            "(buying power unavailable)"
         )
-        fill_trades = portfolio.get(
-            "fill_trades", [t for t in trades if t.get("part") == "fill"]
-        )
-        core_prem = portfolio.get(
-            "core_premium", sum(t["total_premium"] for t in core_trades)
-        )
-        fill_prem = portfolio.get(
-            "fill_premium", sum(t["total_premium"] for t in fill_trades)
-        )
-        total_prem = portfolio["total_premium"]
-        total_contracts = portfolio["total_contracts"]
-        target = portfolio["target"]
-        pct = portfolio["pct_of_target"]
-        core_pct = portfolio.get("core_pct_of_target",
-                                 round(core_prem / target * 100, 1) if target else 0)
-        total_max_loss = portfolio.get("total_max_loss", 0)
-        max_contracts = portfolio.get("max_contracts", 40)
-        fill_min_pop = portfolio.get("fill_min_pop", max(OPTIONS_MIN_POP - 15.0, 0.0))
-
-        # Color for target achievement
-        if pct >= 100:
-            target_color = "#2e7d32"
-            target_icon = "&#x2705;"
-        elif pct >= 75:
-            target_color = "#f57f17"
-            target_icon = "&#x1F7E1;"
-        else:
-            target_color = "#c62828"
-            target_icon = "&#x1F534;"
-
-        portfolio_rr = (
-            f"1:{total_max_loss / total_prem:.1f}" if total_prem > 0 else "N/A"
-        )
-
-        html = f"""
+        return f"""
 <div class="portfolio-section">
-  <h2>{target_icon} Weekly Trade Portfolio &mdash; Target: ${target:,.0f}/week</h2>
-
+  <h2>&#x1F4B0; New Trades &mdash; best edge first, sized by risk</h2>
   <div class="portfolio-kpi">
-    <div class="kpi">
-      <div class="kpi-label">Total Premium</div>
-      <div class="kpi-val" style="color: {target_color};">${total_prem:,.0f}</div>
-    </div>
-    <div class="kpi">
-      <div class="kpi-label">% of Target</div>
-      <div class="kpi-val">{pct:.0f}%</div>
-    </div>
-    <div class="kpi">
-      <div class="kpi-label">Contracts</div>
-      <div class="kpi-val">{total_contracts} / {max_contracts}</div>
-    </div>
-    <div class="kpi">
-      <div class="kpi-label">Total Max Risk</div>
-      <div class="kpi-val" style="color: #c62828;">${total_max_loss:,.0f}</div>
-    </div>
-    <div class="kpi">
-      <div class="kpi-label">Portfolio R/R</div>
-      <div class="kpi-val">{portfolio_rr}</div>
-    </div>
-  </div>
-
-  <div style="display:flex; gap:24px; flex-wrap:wrap; font-size:12px; margin:4px 0 14px; padding:8px 12px; background:#ffffff90; border-radius:8px;">
-    <span>&#x2705; <strong>Part 1 — High-conviction:</strong>
-      <strong style="color:#1b5e20;">${core_prem:,.0f}</strong> ({core_pct:.0f}% of target)</span>
-    <span>&#x2691; <strong>Part 2 — Target fillers:</strong>
-      <strong style="color:#e65100;">${fill_prem:,.0f}</strong>
-      ({(pct - core_pct):.0f}% of target)</span>
-  </div>
-"""
-        running = 0.0
-        idx = 1
-
-        # ---- Part 1: high-conviction ----
-        if core_trades:
-            rows, idx, running = self._portfolio_rows(core_trades, idx, running)
-            html += f"""
-  <div style="font-size:13px; font-weight:700; color:#1b5e20; margin:6px 0 2px;">
-    Part 1 &mdash; High-Conviction &nbsp;<span style="font-weight:400; color:#555; font-size:11px;">
-    (POP&nbsp;&ge;&nbsp;{OPTIONS_MIN_POP:.0f}%, real-time confirmed, no binary event)</span>
+    <div class="kpi"><div class="kpi-label">Expected Value</div>
+      <div class="kpi-val" style="color:#2e7d32;">${total_ev:,.0f}</div></div>
+    <div class="kpi"><div class="kpi-label">Premium Collected</div>
+      <div class="kpi-val">${total_prem:,.0f}</div></div>
+    <div class="kpi"><div class="kpi-label">Capital at Risk</div>
+      <div class="kpi-val" style="color:#c62828;">${at_risk:,.0f}</div></div>
+    <div class="kpi"><div class="kpi-label">Trades</div>
+      <div class="kpi-val">{len(trades)} ({portfolio.get('total_contracts', 0)} ct)</div></div>
   </div>
   {self._PTABLE_HEADER}{rows}
-    <tr class="portfolio-total">
-      <td colspan="7" style="text-align:right; padding-right:12px;">Part 1 subtotal</td>
-      <td style="text-align:right; color:#1b5e20;">${core_prem:,.0f}</td>
-      <td colspan="5"></td>
-    </tr>
   </table>
-"""
-
-        # ---- Part 2: target fillers ----
-        if fill_trades:
-            rows, idx, running = self._portfolio_rows(fill_trades, idx, running)
-            html += f"""
-  <div style="font-size:13px; font-weight:700; color:#e65100; margin:14px 0 2px;">
-    Part 2 &mdash; Target Fillers &nbsp;<span style="font-weight:400; color:#555; font-size:11px;">
-    (confirmed real-time premium, POP {fill_min_pop:.0f}&ndash;{OPTIONS_MIN_POP:.0f}% &mdash; added to reach the ${target:,.0f} target; lower conviction)</span>
-  </div>
-  {self._PTABLE_HEADER}{rows}
-    <tr class="portfolio-total">
-      <td colspan="7" style="text-align:right; padding-right:12px;">Part 2 subtotal</td>
-      <td style="text-align:right; color:#e65100;">${fill_prem:,.0f}</td>
-      <td colspan="5"></td>
-    </tr>
-  </table>
-"""
-
-        html += f"""
-  <div style="margin-top:12px; font-size:14px; font-weight:700; color:#1b5e20; text-align:right;">
-    Combined premium: ${total_prem:,.0f} &nbsp;/&nbsp; ${target:,.0f} target
-    ({pct:.0f}%) &nbsp;|&nbsp; {total_contracts} contracts &nbsp;|&nbsp;
-    Max risk <span style="color:#c62828;">${total_max_loss:,.0f}</span>
-  </div>
-
   <div style="margin-top:10px; font-size:11px; color:#555; border-top:1px solid #a5d6a7; padding-top:8px;">
-    &#x2705; <strong>Part 1</strong> trades cleared the full high-probability gate
-    (POP&nbsp;&ge;&nbsp;{OPTIONS_MIN_POP:.0f}% on <strong>MooMoo real-time premium</strong>,
-    liquid strikes, no binary event before expiry).
-    &#x2691; <strong>Part 2</strong> trades are real-time-priced near-misses
-    (POP&nbsp;{fill_min_pop:.0f}&ndash;{OPTIONS_MIN_POP:.0f}%) added only to reach the ${target:,.0f}
-    weekly target &mdash; treat them as lower conviction and size accordingly.
-    Premium is the confirmed net credit; actual fills may vary. Max
-    {max_contracts} contracts for margin. <strong>NOT financial advice.</strong>
+    {f"{n_cc} covered call(s) on your free shares are listed first. " if n_cc else ""}
+    Every other trade is priced above its fair value on a realized-volatility
+    forecast, confirmed on the live MooMoo book, liquid, and free of earnings
+    before expiry. Expected value is the edge over fair value after a slippage
+    haircut, not a guarantee. New risk deployed: {deploy_txt}; the rest stays in
+    reserve to defend or roll positions. Manage winners at ~50% of the credit.
+    <strong>NOT financial advice.</strong>
   </div>
 </div>
 """
-        return html
 
     def _vix_section(self, ctx: dict) -> str:
         """Compact VIX / volatility regime strip."""

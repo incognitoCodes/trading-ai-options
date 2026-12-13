@@ -105,20 +105,37 @@ class DataCollector:
             return None
 
     def get_batch_data(
-        self, tickers: list[str], period: str = PRICE_HISTORY_PERIOD
+        self, tickers: list[str], period: str = PRICE_HISTORY_PERIOD,
+        deadline: Optional[float] = None,
     ) -> dict[str, Optional[pd.DataFrame]]:
-        """Fetch price data for multiple tickers with rate limiting."""
+        """Fetch price data for multiple tickers with rate limiting.
+
+        `deadline` (a time.time() value) stops the batch early instead of letting
+        a slow or rate-limited data source stall the whole pipeline; tickers are
+        fetched in the order given, so put the important ones first.
+        """
         results = {}
         for i, ticker in enumerate(tickers):
+            if deadline and time.time() > deadline:
+                logger.warning(f"Price fetch time budget hit: skipped {len(tickers) - i} ticker(s)")
+                break
             results[ticker] = self.get_price_data(ticker, period)
             if (i + 1) % BATCH_SIZE == 0:
                 time.sleep(API_DELAY_SECONDS)
         return results
 
-    def get_batch_fundamentals(self, tickers: list[str]) -> dict[str, Optional[dict]]:
-        """Fetch fundamentals for multiple tickers with rate limiting."""
+    def get_batch_fundamentals(
+        self, tickers: list[str], deadline: Optional[float] = None,
+    ) -> dict[str, Optional[dict]]:
+        """Fetch fundamentals for multiple tickers with rate limiting.
+
+        `deadline` (a time.time() value) stops the batch early; see get_batch_data.
+        """
         results = {}
         for i, ticker in enumerate(tickers):
+            if deadline and time.time() > deadline:
+                logger.warning(f"Fundamentals time budget hit: skipped {len(tickers) - i} ticker(s)")
+                break
             results[ticker] = self.get_fundamentals(ticker)
             if (i + 1) % BATCH_SIZE == 0:
                 time.sleep(API_DELAY_SECONDS)
