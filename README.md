@@ -68,6 +68,16 @@ python -m research_agents.run_portfolio_daily    # portfolio action plan
 python run_with_guard.py options                 # run a pipeline with auto-retry
 ```
 
+## Running on an always-on server
+
+To get the emails even when your Mac is asleep, move the jobs to a small
+Linux server running MooMoo OpenD. Follow [docs/SERVER_SETUP.md](docs/SERVER_SETUP.md).
+The short version, on your Mac:
+
+```bash
+python3 scripts/server/deploy_server.py --host YOUR_SERVER_IP
+```
+
 ## Deploying to your scheduled job
 
 The scheduled launchd jobs run a separate copy of the code (by default
